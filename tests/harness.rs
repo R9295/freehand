@@ -1,5 +1,6 @@
 use freehand_rs::agent::{Agent, TurnStatus};
 use freehand_rs::bash::{self, truncate_middle};
+use freehand_rs::code;
 use freehand_rs::transcript::{self, Transcript};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -763,6 +764,178 @@ async fn effort_capabilities_from_models_and_legacy_rejection() {
     agent.switch_model("claude-sonnet-4-5").unwrap();
     assert!(agent.available_efforts().is_empty());
     assert!(agent.set_effort("high").is_err());
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+fn sse_code_call(call_id: &str, src: &str) -> FakeResponse {
+    let input_json = json!({ "code": src }).to_string();
+    FakeResponse::sse(&[
+        (
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input_tokens": 500, "output_tokens": 1 }
+                }
+            }),
+        ),
+        (
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "tool_use", "id": call_id, "name": "code", "input": {} }
+            }),
+        ),
+        (
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "input_json_delta", "partial_json": input_json }
+            }),
+        ),
+        ("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })),
+        (
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "tool_use" },
+                "usage": { "output_tokens": 30 }
+            }),
+        ),
+        ("message_stop", json!({ "type": "message_stop" })),
+    ])
+}
+
+#[tokio::test]
+async fn code_mode_chains_helpers_in_one_turn() {
+    let script = r#"
+write("sub/hello.txt", "alpha\nbeta\ngamma\n")
+edit("sub/hello.txt", "beta", "BETA_EDITED")
+files = glob("**/*.txt")
+hits = grep("BETA_EDITED")
+r = sh("echo shell-ok")
+items = transcript()
+save_transcript([{"role": "user", "content": [{"type": "text", "text": "TRIMMED_BY_CODE"}]}])
+print(f"files={files} hits={hits} sh={r.out.strip()} rc={r.code} read={read('sub/hello.txt', 2, 2).strip()}")
+"#;
+    let server = FakeServer::start(vec![
+        sse_code_call("toolu_code_1", script),
+        sse_text_reply("All helpers worked in one turn."),
+    ])
+    .await;
+
+    let session = temp_dir("code-mode");
+    let workdir = temp_dir("code-mode-wd");
+    let mut agent = test_agent(session.clone(), workdir.clone(), &server.base_url);
+    assert!(agent.cfg.code_mode);
+    let cancel = CancellationToken::new();
+
+    let res = agent
+        .run_headless(Some("Run batched code".to_string()), false, &cancel)
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, TurnStatus::Done);
+    assert_eq!(agent.meta.code_calls, 1);
+    assert_eq!(agent.meta.transcript_edits, 1);
+    assert!(session.join("log/outputs/t001_c1.py").is_file());
+    assert!(session.join("log/outputs/t001_c1.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(workdir.join("sub/hello.txt")).unwrap(),
+        "alpha\nBETA_EDITED\ngamma\n"
+    );
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["tools"][0]["name"], "code");
+    assert!(reqs[0]["system"].as_str().unwrap().contains("Tool: code"));
+
+    let msgs2 = serde_json::to_string(&reqs[1]["messages"]).unwrap();
+    assert!(msgs2.contains("TRIMMED_BY_CODE"));
+    assert!(msgs2.contains("sub/hello.txt:2:BETA_EDITED"));
+    assert!(msgs2.contains("sh=shell-ok rc=0 read=BETA_EDITED"));
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+#[tokio::test]
+async fn code_mode_timeout_kills_process_group() {
+    let session = temp_dir("code-timeout");
+    let workdir = temp_dir("code-timeout-wd");
+    let script_file = session.join("run.py");
+    let outfile = session.join("out.txt");
+    let cancel = CancellationToken::new();
+
+    let out = code::run_code(
+        "python3",
+        "sh('sleep 20')",
+        1,
+        &workdir,
+        &session,
+        &script_file,
+        &outfile,
+        40_000,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(out.killed);
+    assert!(out.shown.contains("[killed after 1s timeout]"));
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+#[tokio::test]
+async fn repl_code_mode_toggle_command() {
+    let server = FakeServer::start(vec![
+        sse_text_reply("Code mode active"),
+        sse_text_reply("Bash mode active"),
+    ])
+    .await;
+
+    let session = temp_dir("repl-code");
+    let workdir = temp_dir("repl-code-wd");
+
+    let bin = env!("CARGO_BIN_EXE_freehand-rs");
+    let mut child = tokio::process::Command::new(bin)
+        .arg("--session")
+        .arg(&session)
+        .arg("--workdir")
+        .arg(&workdir)
+        .arg("--api-base")
+        .arg(&server.base_url)
+        .env("ANTHROPIC_API_KEY", "test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"First\n/code\nSecond\n/code on\n/quit\n")
+        .await
+        .unwrap();
+    drop(stdin);
+
+    let output = child.wait_with_output().await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("mode=code"), "stderr: {stderr}");
+    assert!(stderr.contains("code mode: off (tool: bash)"), "stderr: {stderr}");
+    assert!(stderr.contains("code mode: on (tool: code)"), "stderr: {stderr}");
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["tools"][0]["name"], "code");
+    assert_eq!(reqs[1]["tools"][0]["name"], "bash");
 
     let _ = fs::remove_dir_all(session);
     let _ = fs::remove_dir_all(workdir);

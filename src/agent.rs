@@ -1,5 +1,6 @@
 use crate::anthropic::{self, AnthropicClient, ApiError, ModelInfo, ModelResponse};
 use crate::bash::{self, BashError};
+use crate::code;
 use crate::config::{now_secs, write_json_atomic, Config, Meta, Pricing, SessionLock, DEFAULT_PROMPT};
 use crate::transcript::{self, EditOutcome, Transcript};
 use anyhow::{Context, Result};
@@ -82,7 +83,7 @@ impl Agent {
             let _ = transcript.load(&root)?;
         }
 
-        let prompt = load_or_create_prompt(&root)?;
+        let prompt = load_or_create_prompt(&root, cfg.code_mode)?;
         let client = AnthropicClient::new(&cfg.api_base);
         let user = std::env::var("USER").unwrap_or_else(|_| "the current user".to_string());
 
@@ -166,6 +167,18 @@ impl Agent {
             return custom.clone();
         }
         anthropic::DEFAULT_EFFORTS.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    pub fn set_code_mode(&mut self, enabled: bool) -> Result<bool> {
+        if self.cfg.code_mode == enabled {
+            return Ok(false);
+        }
+        self.cfg.code_mode = enabled;
+        self.prompt = load_or_create_prompt(&self.root, enabled)?;
+        self.request_ends.clear();
+        self.save_config()?;
+        self.journal("code_mode", json!({ "enabled": enabled }));
+        Ok(true)
     }
 
     pub fn set_effort(&mut self, raw: &str) -> std::result::Result<bool, String> {
@@ -502,12 +515,12 @@ impl Agent {
 
             let wire_messages = build_wire_messages(&self.transcript.items, &self.cfg.workdir, &self.request_ends);
             let sent_len = wire_messages.len();
-            let body = AnthropicClient::build_body(
-                &self.cfg,
-                &self.prompt,
-                wire_messages,
-                bash::tool_spec(&self.user),
-            );
+            let tool = if self.cfg.code_mode {
+                code::tool_spec()
+            } else {
+                bash::tool_spec(&self.user)
+            };
+            let body = AnthropicClient::build_body(&self.cfg, &self.prompt, wire_messages, tool);
             let api_key = self.api_key();
 
             let mut printed_any = false;
@@ -622,6 +635,63 @@ impl Agent {
 
                 let (output, is_error) = if let Some(ref reason) = call.invalid {
                     (reason.clone(), true)
+                } else if call.name == "code" {
+                    match code::validate_args(&call.input, self.cfg.bash_timeout_s) {
+                        Err(msg) => (msg, true),
+                        Ok((src, timeout_s)) => {
+                            if self.log_to_stderr {
+                                eprintln!("\x1b[36m[code] {}\x1b[0m", code::preview_line(&src));
+                            }
+                            let script_file = self
+                                .root
+                                .join(format!("log/outputs/t{:03}_c{k}.py", self.meta.turn));
+                            let outfile = self
+                                .root
+                                .join(format!("log/outputs/t{:03}_c{k}.txt", self.meta.turn));
+                            match code::run_code(
+                                &self.cfg.code_python,
+                                &src,
+                                timeout_s,
+                                &self.cfg.workdir,
+                                &self.root,
+                                &script_file,
+                                &outfile,
+                                self.cfg.tool_output_max_chars,
+                                cancel,
+                            )
+                            .await
+                            {
+                                Ok(out) => {
+                                    self.meta.code_calls += 1;
+                                    self.journal(
+                                        "tool_result",
+                                        json!({
+                                            "tool": "code",
+                                            "exit_code": out.exit_code,
+                                            "killed": out.killed,
+                                            "duration_s": (out.duration_s * 10.0).round() / 10.0,
+                                            "chars": out.raw_chars,
+                                            "script": script_file,
+                                            "output": out.output_file,
+                                        }),
+                                    );
+                                    (out.shown, false)
+                                }
+                                Err(BashError::Cancelled) => {
+                                    if !tool_results.is_empty() {
+                                        self.transcript
+                                            .items
+                                            .push(json!({ "role": "user", "content": tool_results }));
+                                    }
+                                    return Ok(TurnResult {
+                                        status: TurnStatus::Cancelled,
+                                        summary: "interrupted".to_string(),
+                                    });
+                                }
+                                Err(BashError::Io(e)) => (format!("code: failed to run ({e})"), true),
+                            }
+                        }
+                    }
                 } else if call.name == "bash" {
                     match bash::validate_args(&call.input, self.cfg.bash_timeout_s) {
                         Err(msg) => (msg, true),
@@ -809,7 +879,7 @@ impl Agent {
     }
 }
 
-fn load_or_create_prompt(root: &Path) -> Result<String> {
+fn load_or_create_prompt(root: &Path, code_mode: bool) -> Result<String> {
     let path = root.join("prompt.md");
     let raw = if path.exists() {
         fs::read_to_string(&path)?
@@ -817,9 +887,16 @@ fn load_or_create_prompt(root: &Path) -> Result<String> {
         fs::write(&path, DEFAULT_PROMPT)?;
         DEFAULT_PROMPT.to_string()
     };
-    let rendered = raw
+    let mut rendered = raw
         .replace("{transcript_path}", &root.join("transcript.json").display().to_string())
         .replace("{image_part}", "an image block");
+    if code_mode {
+        rendered = rendered.replace(
+            "Tool: bash.",
+            "Tool: code (Python 3 script runner with preloaded file, search, shell, and transcript helpers; \
+             batch multiple operations into one script and print only the concise result).",
+        );
+    }
     Ok(rendered)
 }
 

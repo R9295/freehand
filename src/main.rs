@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long)]
     max_turns: Option<u64>,
 
+    /// Use plain bash tool instead of default Python code mode.
+    #[arg(long)]
+    bash_mode: bool,
+
     /// Disable the one-line harness status appended after each turn.
     #[arg(long)]
     no_status_line: bool,
@@ -86,6 +90,9 @@ async fn run() -> Result<ExitCode> {
         agent.cfg.max_turns = Some(max_turns);
         cfg_changed = true;
     }
+    if cli.bash_mode {
+        agent.set_code_mode(false)?;
+    }
     if cli.no_status_line {
         agent.cfg.status_line = false;
         cfg_changed = true;
@@ -118,14 +125,15 @@ async fn run() -> Result<ExitCode> {
 }
 
 async fn run_repl(mut agent: Agent) -> Result<()> {
+    let mode = if agent.cfg.code_mode { "code" } else { "bash" };
     eprintln!(
-        "freehand-rs | model={} | effort={} | workdir={}",
+        "freehand-rs | mode={mode} | model={} | effort={} | workdir={}",
         agent.cfg.model,
         agent.cfg.reasoning_effort,
         agent.cfg.workdir.display()
     );
     eprintln!("transcript: {}", agent.transcript_path().display());
-    eprintln!("commands: /model, /effort, /status, /quit (Ctrl-C interrupts a running turn)");
+    eprintln!("commands: /code, /model, /effort, /status, /quit (Ctrl-C interrupts a running turn)");
 
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut line = String::new();
@@ -154,9 +162,34 @@ async fn run_repl(mut agent: Agent) -> Result<()> {
         match input {
             "/quit" | "/exit" => break,
             "/status" => {
+                let mode = if agent.cfg.code_mode { "code" } else { "bash" };
                 eprintln!("{}", agent.status_line());
-                eprintln!("model: {} (effort: {})", agent.cfg.model, agent.cfg.reasoning_effort);
+                eprintln!(
+                    "mode: {mode} | model: {} (effort: {})",
+                    agent.cfg.model, agent.cfg.reasoning_effort
+                );
                 eprintln!("transcript: {}", agent.transcript_path().display());
+                continue;
+            }
+            "/code" => {
+                let next = !agent.cfg.code_mode;
+                agent.set_code_mode(next)?;
+                eprintln!("code mode: {}", if next { "on (tool: code)" } else { "off (tool: bash)" });
+                continue;
+            }
+            _ if input.starts_with("/code ") => {
+                let arg = input.trim_start_matches("/code").trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "on" | "true" | "1" => {
+                        agent.set_code_mode(true)?;
+                        eprintln!("code mode: on (tool: code)");
+                    }
+                    "off" | "false" | "0" => {
+                        agent.set_code_mode(false)?;
+                        eprintln!("code mode: off (tool: bash)");
+                    }
+                    _ => eprintln!("usage: /code [on|off]"),
+                }
                 continue;
             }
             "/model" => {

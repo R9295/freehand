@@ -208,7 +208,7 @@ pub async fn run_bash(
     })
 }
 
-fn read_capped(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>> {
     let mut f = File::open(path)?;
     let size = f.metadata()?.len();
     if size <= MAX_READ_BYTES {
