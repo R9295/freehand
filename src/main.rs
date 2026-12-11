@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use freehand_rs::agent::{Agent, TurnStatus};
 use freehand_rs::anthropic::{self, ModelInfo};
-use freehand_rs::config::now_secs;
+use freehand_rs::config::{now_secs, Provider};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser, Debug)]
-#[command(name = "freehand-rs", about = "Minimal Anthropic coding agent harness")]
+#[command(name = "freehand-rs", about = "Minimal coding agent harness (Anthropic & Z.AI)")]
 struct Cli {
     /// Task to run headlessly (omit to start the interactive stdin REPL).
     task: Option<String>,
@@ -27,15 +27,23 @@ struct Cli {
     #[arg(long)]
     workdir: Option<PathBuf>,
 
-    /// Anthropic model name (e.g. claude-sonnet-4-6, claude-opus-4-6).
+    /// API provider: anthropic | zai | zai-coding.
+    #[arg(long)]
+    provider: Option<Provider>,
+
+    /// Model name (e.g. claude-sonnet-4-6, glm-5.4).
     #[arg(long)]
     model: Option<String>,
 
-    /// Anthropic API base URL.
+    /// API base URL (overrides the provider default).
     #[arg(long)]
     api_base: Option<String>,
 
-    /// Reasoning effort: off | low | medium | high | max.
+    /// Environment variable holding the API key (overrides the provider default).
+    #[arg(long)]
+    api_key_env: Option<String>,
+
+    /// Reasoning effort: off | low | medium | high | xhigh | max | on.
     #[arg(long)]
     effort: Option<String>,
 
@@ -68,7 +76,40 @@ async fn run() -> Result<ExitCode> {
     let session_dir = cli.session.unwrap_or_else(default_session_dir);
     let (mut agent, resumed) = Agent::open(session_dir)?;
 
+    let inferred_provider = if let Some(p) = cli.provider {
+        Some(p)
+    } else if let Some(ref base) = cli.api_base {
+        Provider::infer_from_api_base(base)
+    } else if let Some(ref model) = cli.model {
+        if agent.cfg.api_base == agent.cfg.provider.default_api_base() {
+            Provider::infer_from_model(model)
+                .filter(|p| p.is_zai() != agent.cfg.provider.is_zai())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut cfg_changed = false;
+    let mut client_dirty = false;
+    if let Some(provider) = inferred_provider {
+        if provider != agent.cfg.provider {
+            let prev = agent.cfg.provider;
+            agent.cfg.provider = provider;
+            if cli.api_base.is_none() && agent.cfg.api_base == prev.default_api_base() {
+                agent.cfg.api_base = provider.default_api_base().to_string();
+            }
+            if cli.api_key_env.is_none() && agent.cfg.api_key_env == prev.default_api_key_env() {
+                agent.cfg.api_key_env = provider.default_api_key_env().to_string();
+            }
+            if cli.model.is_none() && agent.cfg.model == prev.default_model() {
+                agent.cfg.model = provider.default_model().to_string();
+            }
+            client_dirty = true;
+            cfg_changed = true;
+        }
+    }
     if let Some(workdir) = cli.workdir {
         agent.cfg.workdir = workdir;
         cfg_changed = true;
@@ -79,8 +120,15 @@ async fn run() -> Result<ExitCode> {
     }
     if let Some(api_base) = cli.api_base {
         agent.cfg.api_base = api_base;
-        agent.refresh_client();
+        client_dirty = true;
         cfg_changed = true;
+    }
+    if let Some(api_key_env) = cli.api_key_env {
+        agent.cfg.api_key_env = api_key_env;
+        cfg_changed = true;
+    }
+    if client_dirty {
+        agent.refresh_client();
     }
     if let Some(effort) = cli.effort {
         agent.cfg.reasoning_effort = effort;
@@ -127,13 +175,14 @@ async fn run() -> Result<ExitCode> {
 async fn run_repl(mut agent: Agent) -> Result<()> {
     let mode = if agent.cfg.code_mode { "code" } else { "bash" };
     eprintln!(
-        "freehand-rs | mode={mode} | model={} | effort={} | workdir={}",
+        "freehand-rs | mode={mode} | provider={} | model={} | effort={} | workdir={}",
+        agent.cfg.provider,
         agent.cfg.model,
         agent.cfg.reasoning_effort,
         agent.cfg.workdir.display()
     );
     eprintln!("transcript: {}", agent.transcript_path().display());
-    eprintln!("commands: /code, /model, /effort, /status, /quit (Ctrl-C interrupts a running turn)");
+    eprintln!("commands: /code, /provider, /model, /effort, /status, /quit (Ctrl-C interrupts a running turn)");
 
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut line = String::new();
@@ -165,10 +214,23 @@ async fn run_repl(mut agent: Agent) -> Result<()> {
                 let mode = if agent.cfg.code_mode { "code" } else { "bash" };
                 eprintln!("{}", agent.status_line());
                 eprintln!(
-                    "mode: {mode} | model: {} (effort: {})",
-                    agent.cfg.model, agent.cfg.reasoning_effort
+                    "mode: {mode} | provider: {} | model: {} (effort: {})",
+                    agent.cfg.provider, agent.cfg.model, agent.cfg.reasoning_effort
                 );
                 eprintln!("transcript: {}", agent.transcript_path().display());
+                continue;
+            }
+            "/provider" => {
+                pick_provider(&mut agent, &mut stdin).await?;
+                continue;
+            }
+            _ if input.starts_with("/provider ") => {
+                let target = input.trim_start_matches("/provider").trim();
+                if target.is_empty() {
+                    pick_provider(&mut agent, &mut stdin).await?;
+                } else {
+                    apply_provider_switch(&mut agent, target)?;
+                }
                 continue;
             }
             "/code" => {
@@ -296,14 +358,75 @@ async fn pick_model(agent: &mut Agent, stdin: &mut BufReader<tokio::io::Stdin>) 
     Ok(())
 }
 
+async fn pick_provider(agent: &mut Agent, stdin: &mut BufReader<tokio::io::Stdin>) -> Result<()> {
+    for (idx, p) in Provider::ALL.iter().enumerate() {
+        let marker = if *p == agent.cfg.provider { "*" } else { " " };
+        eprintln!(
+            "{marker} {:>2}. {:<10}  {} ({})",
+            idx + 1,
+            p.as_str(),
+            p.default_api_base(),
+            p.default_api_key_env()
+        );
+    }
+
+    print!("provider (number, name, or blank to cancel): ");
+    io::stdout().flush()?;
+    let mut choice = String::new();
+    let n = tokio::select! {
+        res = stdin.read_line(&mut choice) => res?,
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            return Ok(());
+        }
+    };
+    if n == 0 {
+        println!();
+        return Ok(());
+    }
+    let trimmed = choice.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Ok(num) = trimmed.parse::<usize>() {
+        if (1..=Provider::ALL.len()).contains(&num) {
+            apply_provider_switch(agent, Provider::ALL[num - 1].as_str())?;
+        } else {
+            eprintln!("invalid number {num} (choose 1..={})", Provider::ALL.len());
+        }
+    } else {
+        apply_provider_switch(agent, trimmed)?;
+    }
+    Ok(())
+}
+
+fn apply_provider_switch(agent: &mut Agent, target: &str) -> Result<()> {
+    let Some(provider) = Provider::parse(target) else {
+        eprintln!("unknown provider {target:?} (choose: anthropic, zai, zai-coding)");
+        return Ok(());
+    };
+    if agent.switch_provider(provider)? {
+        eprintln!(
+            "switched provider to {} (model: {}, api: {})",
+            agent.cfg.provider, agent.cfg.model, agent.cfg.api_base
+        );
+    } else {
+        eprintln!("provider unchanged ({})", agent.cfg.provider);
+    }
+    Ok(())
+}
+
 async fn pick_effort(agent: &mut Agent, stdin: &mut BufReader<tokio::io::Stdin>) -> Result<()> {
     let offered = agent.available_efforts();
     if offered.is_empty() {
         eprintln!("reasoning effort cannot be set for {}", agent.cfg.model);
         return Ok(());
     }
-    let current = anthropic::normalize_effort(&agent.cfg.reasoning_effort)
+    let mut current = anthropic::normalize_effort(&agent.cfg.reasoning_effort)
         .unwrap_or(&agent.cfg.reasoning_effort);
+    if offered == ["off", "on"] && current != "off" {
+        current = "on";
+    }
     for (idx, level) in offered.iter().enumerate() {
         let marker = if level == current { "*" } else { " " };
         eprintln!("{marker} {:>2}. {level}", idx + 1);

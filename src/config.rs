@@ -8,6 +8,107 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
+pub const ZAI_API_BASE: &str = "https://api.z.ai/api/paas/v4";
+pub const ZAI_CODING_API_BASE: &str = "https://api.z.ai/api/coding/paas/v4";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Provider {
+    #[default]
+    Anthropic,
+    Zai,
+    ZaiCoding,
+}
+
+impl Provider {
+    pub const ALL: &'static [Self] = &[Self::Anthropic, Self::Zai, Self::ZaiCoding];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Zai => "zai",
+            Self::ZaiCoding => "zai-coding",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "claude" => Some(Self::Anthropic),
+            "zai" | "z.ai" | "z-ai" | "zhipu" | "glm" => Some(Self::Zai),
+            "zai-coding" | "z.ai-coding" | "z-ai-coding" | "coding" => Some(Self::ZaiCoding),
+            _ => None,
+        }
+    }
+
+    pub fn default_api_base(self) -> &'static str {
+        match self {
+            Self::Anthropic => ANTHROPIC_API_BASE,
+            Self::Zai => ZAI_API_BASE,
+            Self::ZaiCoding => ZAI_CODING_API_BASE,
+        }
+    }
+
+    pub fn default_api_key_env(self) -> &'static str {
+        match self {
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::Zai | Self::ZaiCoding => "ZAI_API_KEY",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude-sonnet-4-6",
+            Self::Zai | Self::ZaiCoding => "glm-5.4",
+        }
+    }
+
+    pub fn is_zai(self) -> bool {
+        matches!(self, Self::Zai | Self::ZaiCoding)
+    }
+
+    pub fn infer_from_api_base(api_base: &str) -> Option<Self> {
+        let low = api_base.to_ascii_lowercase();
+        if low.contains("api.z.ai/api/anthropic") || low.contains("api.anthropic.com") {
+            return Some(Self::Anthropic);
+        }
+        if low.contains("api.z.ai/api/coding/paas") || low.contains("bigmodel.cn/api/coding/paas") {
+            return Some(Self::ZaiCoding);
+        }
+        if low.contains("api.z.ai/api/paas") || low.contains("bigmodel.cn/api/paas") {
+            return Some(Self::Zai);
+        }
+        None
+    }
+
+    pub fn infer_from_model(model: &str) -> Option<Self> {
+        let slug = model_slug(model);
+        if slug.starts_with("glm-") {
+            Some(Self::Zai)
+        } else if slug.starts_with("claude-") {
+            Some(Self::Anthropic)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Provider {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!("unknown provider {s:?} (expected: anthropic, zai, or zai-coding)")
+        })
+    }
+}
+
 pub const DEFAULT_PROMPT: &str = "\
 You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, \
 executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the \
@@ -37,46 +138,68 @@ pub struct Pricing {
 }
 
 impl Pricing {
-    fn per_million(inp: f64, cached: f64, write: f64, out: f64) -> Self {
+    fn per_million(inp: f64, cached: f64, write: Option<f64>, out: f64) -> Self {
         Self {
             input: inp / 1e6,
             cached_input: cached / 1e6,
-            cache_write: Some(write / 1e6),
+            cache_write: write.map(|w| w / 1e6),
             output: out / 1e6,
         }
     }
 
     pub fn builtin(model: &str) -> Option<Self> {
-        let slug = claude_slug(model);
+        let slug = model_slug(model);
         let p = match slug.as_str() {
-            "claude-opus-5-5" => Self::per_million(4.0, 0.20, 5.0, 20.0),
+            // Anthropic Claude
+            "claude-opus-5-5" => Self::per_million(4.0, 0.20, Some(5.0), 20.0),
             "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => {
-                Self::per_million(5.0, 0.50, 6.25, 25.0)
+                Self::per_million(5.0, 0.50, Some(6.25), 25.0)
             }
-            "claude-sonnet-5-5" | "claude-sonnet-5" => Self::per_million(2.0, 0.20, 2.50, 10.0),
-            "claude-sonnet-4-6" | "claude-sonnet-4-5" => Self::per_million(3.0, 0.30, 3.75, 15.0),
-            "claude-haiku-5-5" => Self::per_million(0.10, 0.01, 0.125, 0.50),
-            "claude-haiku-4-5" => Self::per_million(1.0, 0.10, 1.25, 5.0),
+            "claude-sonnet-5-5" | "claude-sonnet-5" => Self::per_million(2.0, 0.20, Some(2.50), 10.0),
+            "claude-sonnet-4-6" | "claude-sonnet-4-5" => Self::per_million(3.0, 0.30, Some(3.75), 15.0),
+            "claude-haiku-5-5" => Self::per_million(0.10, 0.01, Some(0.125), 0.50),
+            "claude-haiku-4-5" => Self::per_million(1.0, 0.10, Some(1.25), 5.0),
+            // Z.AI GLM
+            "glm-5.4" | "glm-5.3" | "glm-5.2" | "glm-5.1" => Self::per_million(1.40, 0.26, None, 4.40),
+            "glm-5.3-flash" => Self::per_million(0.15, 0.03, None, 0.50),
+            "glm-5.3-flashx" => Self::per_million(0.37, 0.075, None, 1.25),
+            "glm-5-turbo" => Self::per_million(1.20, 0.24, None, 4.00),
+            "glm-5" => Self::per_million(1.00, 0.20, None, 3.20),
+            "glm-4.7" | "glm-4.6" | "glm-4.5" => Self::per_million(0.60, 0.11, None, 2.20),
+            "glm-4.7-flashx" => Self::per_million(0.07, 0.01, None, 0.40),
+            "glm-4.7-flash" | "glm-4.5-flash" | "glm-4.6v-flash" => Self::per_million(0.0, 0.0, None, 0.0),
+            "glm-4.5-air" => Self::per_million(0.20, 0.03, None, 1.10),
+            "glm-4.5v" => Self::per_million(0.60, 0.11, None, 1.80),
             _ => return None,
         };
         Some(p)
     }
 }
 
-/// Strip gateway/provider prefixes (e.g. `gw-claude-sonnet-4-6` -> `claude-sonnet-4-6`).
-pub fn claude_slug(model: &str) -> String {
+/// Strip gateway/provider prefixes (e.g. `gw-claude-sonnet-4-6` -> `claude-sonnet-4-6`,
+/// `zai/glm-5.4` -> `glm-5.4`).
+pub fn model_slug(model: &str) -> String {
     let base = model.split('@').next().unwrap_or(model);
     let tail = base.rsplit('/').next().unwrap_or(base);
     let low = tail.to_ascii_lowercase();
-    match low.find("claude-") {
-        Some(i) => low[i..].to_string(),
-        None => low,
+    if let Some(i) = low.find("claude-") {
+        low[i..].to_string()
+    } else if let Some(i) = low.find("glm-") {
+        low[i..].to_string()
+    } else {
+        low
     }
+}
+
+/// Strip gateway/provider prefixes for Claude models.
+pub fn claude_slug(model: &str) -> String {
+    model_slug(model)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub provider: Provider,
     pub model: String,
     pub api_base: String,
     pub api_key_env: String,
@@ -102,9 +225,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            model: "claude-sonnet-4-6".to_string(),
-            api_base: "https://api.anthropic.com".to_string(),
-            api_key_env: "ANTHROPIC_API_KEY".to_string(),
+            provider: Provider::Anthropic,
+            model: Provider::Anthropic.default_model().to_string(),
+            api_base: Provider::Anthropic.default_api_base().to_string(),
+            api_key_env: Provider::Anthropic.default_api_key_env().to_string(),
             max_output_tokens: None,
             reasoning_effort: "high".to_string(),
             reasoning_summary: false,

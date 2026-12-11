@@ -2,7 +2,7 @@
 name = "freehand-rs"
 version = "0.1.0"
 edition = "2021"
-description = "Minimal Anthropic-only Freehand coding agent harness in Rust"
+description = "Minimal Freehand coding agent harness in Rust (Anthropic and Z.AI)"
 
 [dependencies]
 anyhow = "1"

@@ -1,8 +1,9 @@
 use crate::anthropic::{self, AnthropicClient, ApiError, ModelInfo, ModelResponse};
 use crate::bash::{self, BashError};
 use crate::code;
-use crate::config::{now_secs, write_json_atomic, Config, Meta, Pricing, SessionLock, DEFAULT_PROMPT};
+use crate::config::{now_secs, write_json_atomic, Config, Meta, Pricing, Provider, SessionLock, DEFAULT_PROMPT};
 use crate::transcript::{self, EditOutcome, Transcript};
+use crate::zai::{self, ZaiClient};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -46,13 +47,55 @@ pub struct TurnResult {
     pub summary: String,
 }
 
+enum ProviderClient {
+    Anthropic(AnthropicClient),
+    Zai(ZaiClient),
+}
+
+impl ProviderClient {
+    fn new(provider: Provider, api_base: &str) -> Self {
+        match provider {
+            Provider::Anthropic => Self::Anthropic(AnthropicClient::new(api_base)),
+            Provider::Zai | Provider::ZaiCoding => Self::Zai(ZaiClient::new(api_base)),
+        }
+    }
+
+    async fn list_models(&self, api_key: &str, api_key_env: &str) -> std::result::Result<Vec<ModelInfo>, ApiError> {
+        match self {
+            Self::Anthropic(c) => c.list_models(api_key, api_key_env).await,
+            Self::Zai(c) => c.list_models(api_key, api_key_env).await,
+        }
+    }
+
+    async fn send_with_retries(
+        &self,
+        cfg: &Config,
+        api_key: &str,
+        body: &Value,
+        cancel: &CancellationToken,
+        on_text: &mut (dyn FnMut(&str) + Send),
+        on_retry: &mut (dyn FnMut(&str, f64, u32) + Send),
+    ) -> std::result::Result<ModelResponse, ApiError> {
+        match self {
+            Self::Anthropic(c) => {
+                c.send_with_retries(cfg, api_key, body, cancel, on_text, on_retry)
+                    .await
+            }
+            Self::Zai(c) => {
+                c.send_with_retries(cfg, api_key, body, cancel, on_text, on_retry)
+                    .await
+            }
+        }
+    }
+}
+
 pub struct Agent {
     pub root: PathBuf,
     pub cfg: Config,
     pub meta: Meta,
     pub prompt: String,
     pub transcript: Transcript,
-    client: AnthropicClient,
+    client: ProviderClient,
     notes: Vec<String>,
     request_ends: Vec<usize>,
     model_efforts: Option<Vec<String>>,
@@ -84,7 +127,7 @@ impl Agent {
         }
 
         let prompt = load_or_create_prompt(&root, cfg.code_mode)?;
-        let client = AnthropicClient::new(&cfg.api_base);
+        let client = ProviderClient::new(cfg.provider, &cfg.api_base);
         let user = std::env::var("USER").unwrap_or_else(|_| "the current user".to_string());
 
         let mut agent = Self {
@@ -109,7 +152,41 @@ impl Agent {
     }
 
     pub fn refresh_client(&mut self) {
-        self.client = AnthropicClient::new(&self.cfg.api_base);
+        self.client = ProviderClient::new(self.cfg.provider, &self.cfg.api_base);
+    }
+
+    /// Switch the active API provider between turns, updating defaults (`api_base`, `api_key_env`,
+    /// `model`), persisting `config.json`, and clearing prior thinking blocks.
+    pub fn switch_provider(&mut self, provider: Provider) -> Result<bool> {
+        if self.cfg.provider == provider {
+            return Ok(false);
+        }
+        let previous = self.cfg.provider;
+        self.cfg.provider = provider;
+        self.cfg.api_base = provider.default_api_base().to_string();
+        self.cfg.api_key_env = provider.default_api_key_env().to_string();
+        self.cfg.model = provider.default_model().to_string();
+        self.refresh_client();
+        self.model_efforts = None;
+        self.request_ends.clear();
+        self.save_config()?;
+        if !self.transcript.items.is_empty() {
+            let stripped = self.transcript.strip_thinking();
+            if stripped > 0 {
+                self.save_transcript(true)?;
+            }
+            self.journal(
+                "provider_switch",
+                json!({
+                    "before": previous.as_str(),
+                    "after": provider.as_str(),
+                    "model": self.cfg.model,
+                    "stripped_thinking": stripped,
+                }),
+            );
+            self.save_meta()?;
+        }
+        Ok(true)
     }
 
     pub fn save_config(&self) -> Result<()> {
@@ -160,6 +237,9 @@ impl Agent {
     }
 
     pub fn available_efforts(&self) -> Vec<String> {
+        if self.cfg.provider.is_zai() {
+            return zai::efforts_for_model(&self.cfg.model);
+        }
         if !anthropic::supports_effort(&self.cfg.model) {
             return Vec::new();
         }
@@ -252,7 +332,28 @@ impl Agent {
         if let Some(ref k) = self.api_key_override {
             return k.clone();
         }
-        std::env::var(&self.cfg.api_key_env).unwrap_or_default()
+        if let Ok(k) = std::env::var(&self.cfg.api_key_env) {
+            if !k.is_empty() {
+                return k;
+            }
+        }
+        if self.cfg.api_key_env == "ZAI_API_KEY" {
+            if let Ok(k) = std::env::var("ZHIPU_API_KEY") {
+                if !k.is_empty() {
+                    return k;
+                }
+            }
+        }
+        if self.cfg.api_key_env == "ANTHROPIC_API_KEY"
+            && self.cfg.api_base.contains("api.z.ai/api/anthropic")
+        {
+            if let Ok(k) = std::env::var("ANTHROPIC_AUTH_TOKEN").or_else(|_| std::env::var("ZAI_API_KEY")) {
+                if !k.is_empty() {
+                    return k;
+                }
+            }
+        }
+        String::new()
     }
 
     fn adopt_edit(&mut self, when: &str) {
@@ -419,8 +520,8 @@ impl Agent {
             self.transcript.items = vec![transcript::user_text(&text)];
             self.save_transcript(true)?;
             self.log(&format!(
-                "start: model={} effort={} api={}",
-                self.cfg.model, self.cfg.reasoning_effort, self.cfg.api_base
+                "start: provider={} model={} effort={} api={}",
+                self.cfg.provider, self.cfg.model, self.cfg.reasoning_effort, self.cfg.api_base
             ));
         } else {
             self.log(&format!(
@@ -513,14 +614,30 @@ impl Agent {
             self.flush_notes();
             self.meta.turn += 1;
 
-            let wire_messages = build_wire_messages(&self.transcript.items, &self.cfg.workdir, &self.request_ends);
-            let sent_len = wire_messages.len();
             let tool = if self.cfg.code_mode {
                 code::tool_spec()
             } else {
                 bash::tool_spec(&self.user)
             };
-            let body = AnthropicClient::build_body(&self.cfg, &self.prompt, wire_messages, tool);
+            let (sent_len, body) = match self.cfg.provider {
+                Provider::Anthropic => {
+                    let wire_messages = build_wire_messages(
+                        &self.transcript.items,
+                        &self.cfg.workdir,
+                        &self.request_ends,
+                    );
+                    let len = wire_messages.len();
+                    let body = AnthropicClient::build_body(&self.cfg, &self.prompt, wire_messages, tool);
+                    (len, body)
+                }
+                Provider::Zai | Provider::ZaiCoding => {
+                    let materialized =
+                        transcript::materialize_images(self.transcript.items.clone(), &self.cfg.workdir);
+                    let len = materialized.len();
+                    let body = ZaiClient::build_body(&self.cfg, &self.prompt, &materialized, tool);
+                    (len, body)
+                }
+            };
             let api_key = self.api_key();
 
             let mut printed_any = false;
@@ -821,8 +938,8 @@ impl Agent {
         }
 
         if *status == 400
-            && lower.contains("tool_use")
-            && lower.contains("tool_result")
+            && ((lower.contains("tool_use") && lower.contains("tool_result"))
+                || lower.contains("tool_call"))
             && self.repair_tool_pairs()? > 0
         {
             return Ok(None);
@@ -844,7 +961,10 @@ impl Agent {
         }
 
         if *status == 400
-            && (lower.contains("thinking") || lower.contains("signature") || lower.contains("redacted"))
+            && (lower.contains("thinking")
+                || lower.contains("reasoning_content")
+                || lower.contains("signature")
+                || lower.contains("redacted"))
             && self.transcript.strip_thinking() > 0
         {
             let snippet: String = body.chars().take(1000).collect();
@@ -862,6 +982,8 @@ impl Agent {
             || lower.contains("context length")
             || lower.contains("context window")
             || lower.contains("maximum context")
+            || lower.contains("too many tokens")
+            || lower.contains("exceeds the context")
         {
             return Ok(Some(TurnResult {
                 status: TurnStatus::ContextFull,

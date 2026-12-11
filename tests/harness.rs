@@ -1,7 +1,9 @@
 use freehand_rs::agent::{Agent, TurnStatus};
 use freehand_rs::bash::{self, truncate_middle};
 use freehand_rs::code;
+use freehand_rs::config::{Pricing, Provider, ZAI_API_BASE, ZAI_CODING_API_BASE};
 use freehand_rs::transcript::{self, Transcript};
+use freehand_rs::zai::ZaiClient;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
@@ -31,6 +33,19 @@ impl FakeResponse {
         }
     }
 
+    fn sse_data(chunks: &[Value]) -> Self {
+        let mut body = String::new();
+        for data in chunks {
+            body.push_str(&format!("data: {data}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        Self {
+            status: 200,
+            content_type: "text/event-stream",
+            body,
+        }
+    }
+
     fn json_ok(body: Value) -> Self {
         Self {
             status: 200,
@@ -52,6 +67,7 @@ struct FakeServer {
     base_url: String,
     seen: Arc<Mutex<Vec<Value>>>,
     seen_targets: Arc<Mutex<Vec<String>>>,
+    seen_headers: Arc<Mutex<Vec<String>>>,
     _task: tokio::task::JoinHandle<()>,
 }
 
@@ -62,8 +78,10 @@ impl FakeServer {
         let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_targets = Arc::new(Mutex::new(Vec::new()));
+        let seen_headers = Arc::new(Mutex::new(Vec::new()));
         let seen_bg = Arc::clone(&seen);
         let targets_bg = Arc::clone(&seen_targets);
+        let headers_bg = Arc::clone(&seen_headers);
 
         let task = tokio::spawn(async move {
             loop {
@@ -73,9 +91,11 @@ impl FakeServer {
                 let queue = Arc::clone(&queue);
                 let seen_bg = Arc::clone(&seen_bg);
                 let targets_bg = Arc::clone(&targets_bg);
+                let headers_bg = Arc::clone(&headers_bg);
                 tokio::spawn(async move {
-                    let (target, body) = read_http_request(&mut sock).await;
+                    let (target, head, body) = read_http_request(&mut sock).await;
                     targets_bg.lock().unwrap().push(target);
+                    headers_bg.lock().unwrap().push(head);
                     if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
                         seen_bg.lock().unwrap().push(parsed);
                     }
@@ -99,6 +119,7 @@ impl FakeServer {
             base_url: format!("http://{addr}"),
             seen,
             seen_targets,
+            seen_headers,
             _task: task,
         }
     }
@@ -110,14 +131,19 @@ impl FakeServer {
     fn targets(&self) -> Vec<String> {
         self.seen_targets.lock().unwrap().clone()
     }
+
+    fn headers(&self) -> Vec<String> {
+        self.seen_headers.lock().unwrap().clone()
+    }
 }
 
-async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut header_end = None;
     let mut content_len = 0usize;
     let mut target = String::new();
+    let mut raw_head = String::new();
 
     while let Ok(n) = sock.read(&mut tmp).await {
         if n == 0 {
@@ -127,7 +153,7 @@ async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, Vec<u8>
         if header_end.is_none() {
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 header_end = Some(pos + 4);
-                let head = String::from_utf8_lossy(&buf[..pos]);
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
                 for (i, line) in head.lines().enumerate() {
                     if i == 0 {
                         target = line.to_string();
@@ -137,15 +163,16 @@ async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, Vec<u8>
                         }
                     }
                 }
+                raw_head = head;
             }
         }
         if let Some(end) = header_end {
             if buf.len() >= end + content_len {
-                return (target, buf[end..end + content_len].to_vec());
+                return (target, raw_head, buf[end..end + content_len].to_vec());
             }
         }
     }
-    (target, Vec::new())
+    (target, raw_head, Vec::new())
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -936,6 +963,360 @@ async fn repl_code_mode_toggle_command() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0]["tools"][0]["name"], "code");
     assert_eq!(reqs[1]["tools"][0]["name"], "bash");
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+fn zai_agent(session: PathBuf, workdir: PathBuf, api_base: &str) -> Agent {
+    let (mut agent, _) = Agent::open(session).unwrap();
+    agent.cfg.provider = Provider::Zai;
+    agent.cfg.model = "glm-5.4".to_string();
+    agent.cfg.api_base = api_base.to_string();
+    agent.cfg.api_key_env = "ZAI_API_KEY".to_string();
+    agent.cfg.workdir = workdir;
+    agent.refresh_client();
+    agent.stream_to_stdout = false;
+    agent.log_to_stderr = false;
+    agent.api_key_override = Some("test-zai-key".to_string());
+    agent
+}
+
+fn zai_sse_code_call(call_id: &str, src: &str, reasoning: &str) -> FakeResponse {
+    let args = json!({ "code": src }).to_string();
+    let mid = args.len() / 2;
+    let (p1, p2) = args.split_at(mid);
+    FakeResponse::sse_data(&[
+        json!({
+            "id": "chatcmpl-1",
+            "model": "glm-5.4",
+            "choices": [{ "index": 0, "delta": { "role": "assistant", "reasoning_content": reasoning }, "finish_reason": null }]
+        }),
+        json!({
+            "id": "chatcmpl-1",
+            "model": "glm-5.4",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": { "name": "code", "arguments": p1 }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "id": "chatcmpl-1",
+            "model": "glm-5.4",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": { "arguments": p2 }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "id": "chatcmpl-1",
+            "model": "glm-5.4",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+        }),
+        json!({
+            "id": "chatcmpl-1",
+            "model": "glm-5.4",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 50,
+                "total_tokens": 1250,
+                "prompt_tokens_details": { "cached_tokens": 200 }
+            }
+        }),
+    ])
+}
+
+fn zai_sse_text_reply(text: &str) -> FakeResponse {
+    let mid = text.len() / 2;
+    let (p1, p2) = text.split_at(mid);
+    FakeResponse::sse_data(&[
+        json!({
+            "id": "chatcmpl-2",
+            "model": "glm-5.4",
+            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": p1 }, "finish_reason": null }]
+        }),
+        json!({
+            "id": "chatcmpl-2",
+            "model": "glm-5.4",
+            "choices": [{ "index": 0, "delta": { "content": p2 }, "finish_reason": null }]
+        }),
+        json!({
+            "id": "chatcmpl-2",
+            "model": "glm-5.4",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        }),
+        json!({
+            "id": "chatcmpl-2",
+            "model": "glm-5.4",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1500,
+                "completion_tokens": 30,
+                "total_tokens": 1530,
+                "prompt_tokens_details": { "cached_tokens": 1000 }
+            }
+        }),
+    ])
+}
+
+#[tokio::test]
+async fn zai_multi_turn_tool_loop_preserved_thinking_and_accounting() {
+    let server = FakeServer::start(vec![
+        zai_sse_code_call("call_zai_1", "print('hello-from-zai')", "Need to print greeting."),
+        zai_sse_text_reply("All done via Z.AI!"),
+    ])
+    .await;
+
+    let session = temp_dir("zai-loop");
+    let workdir = temp_dir("zai-loop-wd");
+    let mut agent = zai_agent(session.clone(), workdir.clone(), &server.base_url);
+    let cancel = CancellationToken::new();
+
+    let res = agent
+        .run_headless(Some("Run code on Z.AI".to_string()), false, &cancel)
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, TurnStatus::Done);
+    assert_eq!(res.summary, "All done via Z.AI!");
+    assert_eq!(agent.meta.turn, 2);
+    assert_eq!(agent.meta.code_calls, 1);
+    // prompt_tokens already includes cached_tokens, so total input must not double-count cached tokens.
+    assert_eq!(agent.meta.input_tokens, 2700);
+    assert_eq!(agent.meta.cached_tokens, 1200);
+    assert_eq!(agent.meta.output_tokens, 80);
+    assert!(agent.meta.cost_known);
+    assert!(agent.meta.cost_usd > 0.0);
+
+    let targets = server.targets();
+    assert_eq!(targets.len(), 2);
+    assert!(targets[0].starts_with("POST /chat/completions"));
+    let headers = server.headers();
+    assert!(
+        headers[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-zai-key"),
+        "headers: {}",
+        headers[0]
+    );
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["model"], "glm-5.4");
+    assert_eq!(reqs[0]["stream"], true);
+    assert_eq!(reqs[0]["tool_stream"], true);
+    assert_eq!(reqs[0]["thinking"]["type"], "enabled");
+    assert_eq!(reqs[0]["thinking"]["clear_thinking"], false);
+    assert_eq!(reqs[0]["reasoning_effort"], "high");
+    assert_eq!(reqs[0]["tools"][0]["type"], "function");
+    assert_eq!(reqs[0]["tools"][0]["function"]["name"], "code");
+    assert_eq!(reqs[0]["messages"][0]["role"], "system");
+
+    // Turn 2 must preserve reasoning_content + tool_calls on assistant and pass tool result as role="tool".
+    let msgs2 = reqs[1]["messages"].as_array().unwrap();
+    let assistant = msgs2.iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(assistant["reasoning_content"], "Need to print greeting.");
+    assert_eq!(assistant["tool_calls"][0]["id"], "call_zai_1");
+    assert_eq!(assistant["tool_calls"][0]["function"]["name"], "code");
+    let tool_msg = msgs2.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(tool_msg["tool_call_id"], "call_zai_1");
+    assert!(tool_msg["content"].as_str().unwrap().contains("hello-from-zai"));
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+#[tokio::test]
+async fn zai_list_models_efforts_and_thinking_modes() {
+    let server = FakeServer::start(vec![FakeResponse::json_ok(json!({
+        "object": "list",
+        "data": [
+            { "id": "glm-5.4", "object": "model", "owned_by": "zhipuai" },
+            { "id": "glm-5.2", "object": "model", "owned_by": "zhipuai" },
+            { "id": "glm-4.7", "object": "model", "owned_by": "zhipuai" }
+        ]
+    }))])
+    .await;
+
+    let session = temp_dir("zai-models");
+    let workdir = temp_dir("zai-models-wd");
+    let mut agent = zai_agent(session.clone(), workdir.clone(), &server.base_url);
+
+    let models = agent.list_models().await.unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].id, "glm-5.4");
+    assert_eq!(
+        models[0].efforts,
+        Some(vec!["low".to_string(), "high".to_string(), "max".to_string()])
+    );
+    assert!(server.targets()[0].starts_with("GET /models"));
+
+    // GLM-5.4 rejects "off" and "medium", accepts "max".
+    assert!(agent.set_effort("off").is_err());
+    assert!(agent.set_effort("medium").is_err());
+    assert_eq!(agent.set_effort("max"), Ok(true));
+    let body_54 = ZaiClient::build_body(&agent.cfg, "sys", &[], code::tool_spec());
+    assert_eq!(body_54["thinking"]["type"], "enabled");
+    assert_eq!(body_54["reasoning_effort"], "max");
+
+    // GLM-5.2 supports turning thinking off.
+    agent.switch_model("glm-5.2").unwrap();
+    assert_eq!(agent.set_effort("off"), Ok(true));
+    let body_52 = ZaiClient::build_body(&agent.cfg, "sys", &[], code::tool_spec());
+    assert_eq!(body_52["thinking"]["type"], "disabled");
+    assert!(body_52.get("reasoning_effort").is_none());
+
+    // GLM-4.7 supports off/on toggle without reasoning_effort.
+    agent.switch_model("glm-4.7").unwrap();
+    assert_eq!(agent.available_efforts(), vec!["off", "on"]);
+    assert_eq!(agent.set_effort("on"), Ok(true));
+    let body_47 = ZaiClient::build_body(&agent.cfg, "sys", &[], code::tool_spec());
+    assert_eq!(body_47["thinking"]["type"], "enabled");
+    assert!(body_47.get("reasoning_effort").is_none());
+
+    // Pricing built-in covers GLM models.
+    assert!(Pricing::builtin("glm-5.4").is_some());
+    assert!(Pricing::builtin("zai/glm-5.3-flash").is_some());
+    assert!(Pricing::builtin("glm-4.7").is_some());
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+#[tokio::test]
+async fn zai_retries_1302_and_handles_sensitive_refusal() {
+    let network_err_stream = FakeResponse::sse_data(&[json!({
+        "id": "chatcmpl-err",
+        "model": "glm-5.4",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "network_error" }]
+    })]);
+    let sensitive_stream = FakeResponse::sse_data(&[json!({
+        "id": "chatcmpl-ref",
+        "model": "glm-5.4",
+        "choices": [{ "index": 0, "delta": { "content": "" }, "finish_reason": "sensitive" }]
+    })]);
+    let server = FakeServer::start(vec![
+        FakeResponse::json_err(
+            429,
+            json!({ "error": { "code": "1302", "message": "Rate limit reached for requests" } }),
+        ),
+        network_err_stream,
+        zai_sse_text_reply("Recovered on Z.AI"),
+        sensitive_stream,
+    ])
+    .await;
+
+    let session = temp_dir("zai-retry");
+    let workdir = temp_dir("zai-retry-wd");
+    let mut agent = zai_agent(session.clone(), workdir.clone(), &server.base_url);
+    let cancel = CancellationToken::new();
+
+    let res = agent.submit("First try", &cancel).await.unwrap();
+    assert_eq!(res.status, TurnStatus::Replied);
+    assert_eq!(res.summary, "Recovered on Z.AI");
+    assert_eq!(server.requests().len(), 3);
+
+    let res2 = agent.submit("Sensitive prompt", &cancel).await.unwrap();
+    assert_eq!(res2.status, TurnStatus::StoppedRefusal);
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+#[test]
+fn zai_images_and_provider_inference() {
+    let wd = temp_dir("zai-img");
+    fs::write(wd.join("ok.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+    let items = vec![json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "Inspect this image" },
+            { "type": "image", "path": "ok.png" }
+        ]
+    })];
+    let materialized = transcript::materialize_images(items, &wd);
+    let msgs = freehand_rs::zai::convert_messages("sys", &materialized, true);
+    let user_parts = msgs[1]["content"].as_array().unwrap();
+    assert_eq!(user_parts[0]["type"], "text");
+    assert_eq!(user_parts[1]["type"], "image_url");
+    let url = user_parts[1]["image_url"]["url"].as_str().unwrap();
+    assert!(url.starts_with("data:image/png;base64,"), "url was: {url}");
+
+    assert_eq!(Provider::infer_from_api_base(ZAI_API_BASE), Some(Provider::Zai));
+    assert_eq!(
+        Provider::infer_from_api_base(ZAI_CODING_API_BASE),
+        Some(Provider::ZaiCoding)
+    );
+    assert_eq!(
+        Provider::infer_from_api_base("https://api.z.ai/api/anthropic"),
+        Some(Provider::Anthropic)
+    );
+    assert_eq!(Provider::infer_from_model("glm-5.4"), Some(Provider::Zai));
+    assert_eq!(Provider::infer_from_model("claude-opus-4-6"), Some(Provider::Anthropic));
+
+    let _ = fs::remove_dir_all(wd);
+}
+
+#[tokio::test]
+async fn zai_cli_provider_flag_and_repl_provider_switch() {
+    let server = FakeServer::start(vec![zai_sse_text_reply("Hello from GLM-5.4!")]).await;
+    let session = temp_dir("zai-repl");
+    let workdir = temp_dir("zai-repl-wd");
+
+    let bin = env!("CARGO_BIN_EXE_freehand-rs");
+    let mut child = tokio::process::Command::new(bin)
+        .arg("--session")
+        .arg(&session)
+        .arg("--workdir")
+        .arg(&workdir)
+        .arg("--provider")
+        .arg("zai")
+        .arg("--api-base")
+        .arg(&server.base_url)
+        .env("ZAI_API_KEY", "test-zai-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"Hi GLM\n/provider zai-coding\n/quit\n")
+        .await
+        .unwrap();
+    drop(stdin);
+
+    let output = child.wait_with_output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("provider=zai | model=glm-5.4"), "stderr: {stderr}");
+    assert!(stdout.contains("Hello from GLM-5.4!"), "stdout: {stdout}");
+    assert!(stderr.contains("switched provider to zai-coding"), "stderr: {stderr}");
+
+    let cfg_disk: Value =
+        serde_json::from_str(&fs::read_to_string(session.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg_disk["provider"], "zai-coding");
+    assert_eq!(cfg_disk["api_base"], ZAI_CODING_API_BASE);
+    assert_eq!(cfg_disk["api_key_env"], "ZAI_API_KEY");
+    assert_eq!(cfg_disk["model"], "glm-5.4");
 
     let _ = fs::remove_dir_all(session);
     let _ = fs::remove_dir_all(workdir);

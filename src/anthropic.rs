@@ -27,6 +27,7 @@ pub fn supports_effort(model: &str) -> bool {
 pub fn normalize_effort(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "none" => Some("off"),
+        "on" => Some("on"),
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
@@ -420,14 +421,14 @@ pub fn digest(resp: &ModelResponse, keep_reasoning: bool) -> (Option<Value>, Vec
 }
 
 #[derive(Default)]
-struct SseDecoder {
+pub(crate) struct SseDecoder {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
 }
 
 impl SseDecoder {
-    fn push(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
@@ -441,7 +442,7 @@ impl SseDecoder {
         out
     }
 
-    fn finish(&mut self) -> Vec<(Option<String>, String)> {
+    pub(crate) fn finish(&mut self) -> Vec<(Option<String>, String)> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
             let line = String::from_utf8_lossy(&self.buf).trim_end_matches('\r').to_string();
@@ -619,7 +620,7 @@ fn append_str_field(obj: &mut Value, key: &str, suffix: &str) {
     }
 }
 
-fn retry_plan(err: &ApiError, attempt: u32, max_retries: u32) -> Option<(f64, String)> {
+pub(crate) fn retry_plan(err: &ApiError, attempt: u32, max_retries: u32) -> Option<(f64, String)> {
     if attempt >= max_retries {
         return None;
     }
@@ -633,7 +634,18 @@ fn retry_plan(err: &ApiError, attempt: u32, max_retries: u32) -> Option<(f64, St
         } => {
             let transient = *status >= 500
                 || matches!(*status, 408 | 409 | 429)
-                || matches!(code.as_deref(), Some("overloaded_error" | "rate_limit_error" | "api_error"));
+                || matches!(
+                    code.as_deref(),
+                    Some(
+                        "overloaded_error"
+                            | "rate_limit_error"
+                            | "api_error"
+                            | "1302"
+                            | "1303"
+                            | "1305"
+                            | "1234"
+                    )
+                );
             if !transient {
                 return None;
             }
@@ -645,7 +657,7 @@ fn retry_plan(err: &ApiError, attempt: u32, max_retries: u32) -> Option<(f64, St
     }
 }
 
-fn parse_retry_after(headers: &HeaderMap) -> Option<f64> {
+pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<f64> {
     headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
@@ -656,11 +668,12 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<f64> {
 pub fn error_code(body: &str) -> Option<String> {
     let v: Value = serde_json::from_str(body).ok()?;
     let inner = v.get("error").unwrap_or(&v);
-    inner
-        .get("type")
-        .or_else(|| inner.get("code"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
+    let field = inner.get("type").or_else(|| inner.get("code"))?;
+    match field {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 pub fn error_detail(body: &str) -> String {
@@ -692,7 +705,7 @@ fn parse_model_efforts(item: &Value) -> Option<Vec<String>> {
     (levels.len() > 1).then_some(levels)
 }
 
-fn is_loopback(url: &str) -> bool {
+pub(crate) fn is_loopback(url: &str) -> bool {
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
