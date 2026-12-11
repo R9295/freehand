@@ -3,6 +3,7 @@ use clap::Parser;
 use freehand_rs::agent::{Agent, TurnStatus};
 use freehand_rs::anthropic::{self, ModelInfo};
 use freehand_rs::config::{now_secs, Provider};
+use freehand_rs::lineedit::{self, PromptAction};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -182,33 +183,23 @@ async fn run_repl(mut agent: Agent) -> Result<()> {
         agent.cfg.workdir.display()
     );
     eprintln!("transcript: {}", agent.transcript_path().display());
-    eprintln!("commands: /code, /provider, /model, /effort, /status, /quit (Ctrl-C interrupts a running turn)");
+    eprintln!("commands: /code, /provider, /model, /effort, /status, /quit");
+    if lineedit::stdin_is_tty() {
+        eprintln!("keys: Ctrl-C clears the prompt (twice on an empty prompt exits), Ctrl-C during a turn interrupts it");
+    }
 
+    let tty = lineedit::stdin_is_tty();
     let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut line = String::new();
 
     loop {
-        print!("\n> ");
-        io::stdout().flush()?;
-        line.clear();
-
-        let n = tokio::select! {
-            res = stdin.read_line(&mut line) => res?,
-            _ = tokio::signal::ctrl_c() => {
-                println!();
-                break;
-            }
+        let input = match lineedit::read_prompt(&mut stdin, "> ", tty).await? {
+            PromptAction::Line(line) => line,
+            PromptAction::Quit | PromptAction::Eof => break,
         };
-        if n == 0 {
-            println!();
-            break;
-        }
-
-        let input = line.trim();
         if input.is_empty() {
             continue;
         }
-        match input {
+        match input.as_str() {
             "/quit" | "/exit" => break,
             "/status" => {
                 let mode = if agent.cfg.code_mode { "code" } else { "bash" };
@@ -291,7 +282,7 @@ async fn run_repl(mut agent: Agent) -> Result<()> {
                 sig_cancel.cancel();
             }
         });
-        let res = agent.submit(input, &cancel).await?;
+        let res = agent.submit(&input, &cancel).await?;
         sig.abort();
 
         if !matches!(res.status, TurnStatus::Replied | TurnStatus::Done) {

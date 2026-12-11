@@ -7,7 +7,7 @@ use freehand_rs::zai::ZaiClient;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -583,6 +583,215 @@ async fn interactive_stdin_repl_smoke_test() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("Hello from REPL!"), "stdout was: {stdout}");
     assert!(stderr.contains("[harness] turn 1"), "stderr was: {stderr}");
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+// --- Ctrl-C handling at the REPL prompt (needs a real terminal, hence a pty) ---
+
+/// Opens a pty pair and returns the master side plus the slave device path.
+fn open_pty() -> (std::fs::File, PathBuf) {
+    use std::ffi::CStr;
+    use std::os::unix::io::FromRawFd;
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+        assert_eq!(libc::grantpt(master), 0, "grantpt: {}", std::io::Error::last_os_error());
+        assert_eq!(libc::unlockpt(master), 0, "unlockpt: {}", std::io::Error::last_os_error());
+        let name = libc::ptsname(master);
+        assert!(!name.is_null(), "ptsname: {}", std::io::Error::last_os_error());
+        let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+        (std::fs::File::from_raw_fd(master), PathBuf::from(name))
+    }
+}
+
+/// Spawns a thread that copies everything the child writes to the pty into a shared
+/// string, and returns that string plus a handle for writing to the child's terminal.
+fn pty_reader(master: std::fs::File) -> (Arc<Mutex<String>>, std::fs::File) {
+    let out = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&out);
+    let writer = master.try_clone().unwrap();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut master = master;
+        let mut buf = [0u8; 4096];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => sink.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n])),
+            }
+        }
+    });
+    (out, writer)
+}
+
+/// Blocks until the captured pty output satisfies `pred`, returning a snapshot of it.
+/// The pty turns every newline into CRLF, so carriage returns are stripped first.
+async fn wait_for_pty(out: &Arc<Mutex<String>>, pred: impl Fn(&str) -> bool, what: &str) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let snap = out.lock().unwrap().replace('\r', "");
+        if pred(&snap) {
+            return snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}; pty output was:\n{snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Builds a command that runs on the pty slave. With `controlling`, the child gets its
+/// own session with the pty as controlling terminal, so a Ctrl-C written to the master
+/// is turned into SIGINT by the line discipline while the terminal is in cooked mode.
+fn pty_command(bin: &str, slave: &Path, controlling: bool) -> tokio::process::Command {
+    use std::os::unix::process::CommandExt;
+    let stdin = std::fs::File::open(slave).unwrap();
+    let stdout = std::fs::OpenOptions::new().read(true).write(true).open(slave).unwrap();
+    let stderr = stdout.try_clone().unwrap();
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.stdin(std::process::Stdio::from(stdin))
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::from(stderr));
+    if controlling {
+        unsafe {
+            cmd.as_std_mut().pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as libc::c_ulong, 0);
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
+#[tokio::test]
+async fn repl_tty_ctrl_c_clears_text_and_double_ctrl_c_exits() {
+    use std::io::Write;
+    let server = FakeServer::start(vec![]).await;
+    let session = temp_dir("repl-ctrlc");
+    let workdir = temp_dir("repl-ctrlc-wd");
+    let (master, slave) = open_pty();
+    let (out, mut writer) = pty_reader(master);
+
+    let bin = env!("CARGO_BIN_EXE_freehand-rs");
+    let mut child = {
+        let mut cmd = pty_command(bin, &slave, false);
+        cmd.arg("--session")
+            .arg(&session)
+            .arg("--workdir")
+            .arg(&workdir)
+            .arg("--api-base")
+            .arg(&server.base_url)
+            .env("ANTHROPIC_API_KEY", "test-key");
+        cmd.spawn().unwrap()
+    };
+
+    // The prompt is printed only once raw mode is active, so everything echoed after
+    // this point is the REPL's own echo rather than the terminal's.
+    wait_for_pty(&out, |s| s.ends_with("\n> "), "first prompt").await;
+
+    // Typing is echoed, and Ctrl-C with text on the line clears it instead of quitting.
+    writer.write_all(b"hello").unwrap();
+    wait_for_pty(&out, |s| s.ends_with("> hello"), "echoed text").await;
+    writer.write_all(&[0x03]).unwrap();
+    let snap = wait_for_pty(&out, |s| s.contains("^C"), "Ctrl-C reset").await;
+    assert!(snap.ends_with("^C\n> "), "expected a fresh prompt after ^C; pty output was:\n{snap}");
+    assert!(child.try_wait().unwrap().is_none(), "Ctrl-C with text on the line must not exit");
+
+    // Enter on the cleared line submits nothing.
+    writer.write_all(b"\n").unwrap();
+    let snap = wait_for_pty(&out, |s| s.matches("\n> ").count() >= 3, "prompt after empty line").await;
+    assert!(snap.ends_with("\n\n> "), "pty output was:\n{snap}");
+
+    // The first Ctrl-C on an empty line only hints; the second one exits cleanly.
+    writer.write_all(&[0x03]).unwrap();
+    let snap = wait_for_pty(&out, |s| s.contains("(press Ctrl-C again to exit)"), "quit hint").await;
+    assert!(snap.ends_with("^C\n(press Ctrl-C again to exit)\n> "), "pty output was:\n{snap}");
+    assert!(child.try_wait().unwrap().is_none(), "a single Ctrl-C on an empty line must not exit");
+    writer.write_all(&[0x03]).unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("second Ctrl-C should exit the REPL")
+        .unwrap();
+    assert!(output.status.success(), "exit status: {:?}", output.status);
+    let snap = wait_for_pty(&out, |s| s.ends_with("^C\n"), "final ^C").await;
+    assert_eq!(snap.matches("^C").count(), 3, "pty output was:\n{snap}");
+
+    assert!(server.requests().is_empty(), "no turn should have been submitted");
+
+    let _ = fs::remove_dir_all(session);
+    let _ = fs::remove_dir_all(workdir);
+}
+
+#[tokio::test]
+async fn repl_tty_ctrl_c_during_turn_still_interrupts() {
+    use std::io::Write;
+    // A server that reads the request and then never answers keeps the turn running.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (got_request, request_seen) = tokio::sync::oneshot::channel();
+    let holder = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 65536];
+        let mut used = 0;
+        while used < buf.len() {
+            let n = sock.read(&mut buf[used..]).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            used += n;
+            if buf[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                let _ = got_request.send(());
+                break;
+            }
+        }
+        // Hold the connection open without responding until the client goes away.
+        while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+    });
+
+    let session = temp_dir("repl-ctrlc-turn");
+    let workdir = temp_dir("repl-ctrlc-turn-wd");
+    let (master, slave) = open_pty();
+    let (out, mut writer) = pty_reader(master);
+    let bin = env!("CARGO_BIN_EXE_freehand-rs");
+    let mut child = {
+        let mut cmd = pty_command(bin, &slave, true);
+        cmd.arg("--session")
+            .arg(&session)
+            .arg("--workdir")
+            .arg(&workdir)
+            .arg("--api-base")
+            .arg(&base_url)
+            .env("ANTHROPIC_API_KEY", "test-key");
+        cmd.spawn().unwrap()
+    };
+    wait_for_pty(&out, |s| s.ends_with("\n> "), "first prompt").await;
+
+    // Submit a message and wait until the request is in flight (no response coming).
+    writer.write_all(b"take a while\n").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), request_seen)
+        .await
+        .expect("agent never sent the request")
+        .unwrap();
+
+    // The terminal is back in cooked mode during a turn, so Ctrl-C arrives as SIGINT
+    // and interrupts the turn instead of being treated as prompt input.
+    writer.write_all(&[0x03]).unwrap();
+    wait_for_pty(&out, |s| s.contains("[interrupting turn...]"), "interrupt notice").await;
+    let snap = wait_for_pty(&out, |s| s.contains("[cancelled] interrupted"), "cancelled turn").await;
+    assert!(snap.ends_with("[cancelled] interrupted\n\n> "), "pty output was:\n{snap}");
+    assert!(child.try_wait().unwrap().is_none(), "Ctrl-C during a turn must not exit the REPL");
+
+    writer.write_all(b"/quit\n").unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("REPL should exit on /quit")
+        .unwrap();
+    assert!(output.status.success(), "exit status: {:?}", output.status);
+    holder.abort();
 
     let _ = fs::remove_dir_all(session);
     let _ = fs::remove_dir_all(workdir);
